@@ -1,0 +1,121 @@
+#Grey Wolf
+import numpy as np
+import pandas as pd
+from sklearn.datasets import make_classification
+from sklearn.feature_selection import mutual_info_classif
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import MinMaxScaler
+from sklearn.svm import SVC
+from sklearn.metrics import accuracy_score
+
+# 1. Load & Preprocess Data (Replace with NSL-KDD CSV loading in production)
+# Example: df = pd.read_csv('NSL_KDD.csv')
+X, y = make_classification(n_samples=1000, n_features=41, n_informative=15, 
+                           n_redundant=10, random_state=42)
+
+scaler = MinMaxScaler()
+X_scaled = scaler.fit_transform(X)
+
+# 2. Stage 1: Filter-Based Reduction using Mutual Information (Redundancy Removal)
+mi_scores = mutual_info_classif(X_scaled, y, random_state=42)
+# Keep top 25 features based on Mutual Information before wrapper optimization
+top_k_indices = np.argsort(mi_scores)[::-1][:25]
+X_filtered = X_scaled[:, top_k_indices]
+
+X_train, X_test, y_train, y_test = train_test_split(
+    X_filtered, y, test_size=0.3, random_state=42
+)
+
+# 3. Stage 2: Wrapper-Based Binary Grey Wolf Optimizer (BGWO)
+def sigmoid(x):
+    return 1 / (1 + np.exp(-np.clip(x, -25, 25)))
+
+def fitness_function(binary_mask, X_tr, y_tr, X_te, y_te, alpha_weight=0.99):
+    """
+    Balances classification accuracy and feature subset size.
+    """
+    selected_cols = np.where(binary_mask == 1)[0]
+    if len(selected_cols) == 0:
+        return 1.0  # Worst fitness (error = 1.0)
+    
+    clf = SVC(kernel='rbf', C=1.0, random_state=42)
+    clf.fit(X_tr[:, selected_cols], y_tr)
+    preds = clf.predict(X_te[:, selected_cols])
+    
+    error_rate = 1.0 - accuracy_score(y_te, preds)
+    feature_ratio = len(selected_cols) / X_tr.shape[1]
+    
+    # Minimize error rate and number of selected features
+    fitness = alpha_weight * error_rate + (1 - alpha_weight) * feature_ratio
+    return fitness
+
+def binary_gwo(X_tr, y_tr, X_te, y_te, num_wolves=10, max_iter=15):
+    dim = X_tr.shape[1]
+    
+    # Initialize wolf positions randomly in binary space
+    positions = np.random.randint(2, size=(num_wolves, dim))
+    
+    alpha_pos = np.zeros(dim)
+    alpha_score = float("inf")
+    
+    beta_pos = np.zeros(dim)
+    beta_score = float("inf")
+    
+    delta_pos = np.zeros(dim)
+    delta_score = float("inf")
+    
+    for iteration in range(max_iter):
+        for i in range(num_wolves):
+            fitness = fitness_function(positions[i], X_tr, y_tr, X_te, y_te)
+            
+            # Update Alpha, Beta, and Delta wolves
+            if fitness < alpha_score:
+                delta_score, delta_pos = beta_score, beta_pos.copy()
+                beta_score, beta_pos = alpha_score, alpha_pos.copy()
+                alpha_score, alpha_pos = fitness, positions[i].copy()
+            elif fitness < beta_score:
+                delta_score, delta_pos = beta_score, beta_pos.copy()
+                beta_score, beta_pos = fitness, positions[i].copy()
+            elif fitness < delta_score:
+                delta_score, delta_pos = fitness, positions[i].copy()
+        
+        # Linearly decreasing parameter 'a' from 2 to 0
+        a = 2 - iteration * (2 / max_iter)
+        
+        # Update positions of omega wolves
+        for i in range(num_wolves):
+            for j in range(dim):
+                r1, r2 = np.random.rand(), np.random.rand()
+                A1, C1 = 2 * a * r1 - a, 2 * r2
+                D_alpha = abs(C1 * alpha_pos[j] - positions[i, j])
+                X1 = alpha_pos[j] - A1 * D_alpha
+                
+                r1, r2 = np.random.rand(), np.random.rand()
+                A2, C2 = 2 * a * r1 - a, 2 * r2
+                D_beta = abs(C2 * beta_pos[j] - positions[i, j])
+                X2 = beta_pos[j] - A2 * D_beta
+                
+                r1, r2 = np.random.rand(), np.random.rand()
+                A3, C3 = 2 * a * r1 - a, 2 * r2
+                D_delta = abs(C3 * delta_pos[j] - positions[i, j])
+                X3 = delta_pos[j] - A3 * D_delta
+                
+                # Continuous average mapped to binary via Sigmoid transfer function
+                continuous_pos = (X1 + X2 + X3) / 3.0
+                if sigmoid(continuous_pos) >= np.random.rand():
+                    positions[i, j] = 1
+                else:
+                    positions[i, j] = 0
+                    
+        print(f"Iteration {iteration + 1}/{max_iter} | Best Fitness: {alpha_score:.4f} | Selected Features: {int(np.sum(alpha_pos))}")
+        
+    return alpha_pos
+
+# Run Optimization
+best_mask = binary_gwo(X_train, y_train, X_test, y_test, num_wolves=8, max_iter=10)
+final_selected_indices = top_k_indices[np.where(best_mask == 1)[0]]
+
+print("\n--- Final Results ---")
+print(f"Original Feature Count: {X.shape[1]}")
+print(f"Optimal Feature Count: {len(final_selected_indices)}")
+print(f"Selected Feature Indices: {final_selected_indices}")
