@@ -1,0 +1,157 @@
+import math
+import random
+import numpy as np
+
+
+def levy_flight(dim: int, beta: float = 1.5) -> np.ndarray:
+    """Generate Lévy flight step vector using Mantegna's algorithm."""
+    sigma_u = (
+        math.gamma(1 + beta)
+        * math.sin(math.pi * beta / 2)
+        / (math.gamma((1 + beta) / 2) * beta * (2 ** ((beta - 1) / 2)))
+    ) ** (1 / beta)
+    u = np.random.normal(0, sigma_u, size=dim)
+    v = np.random.normal(0, 1.0, size=dim)
+    return u / (np.abs(v) ** (1 / beta))
+
+
+class CloudSchedulerNAGCSA:
+    def __init__(
+        self,
+        task_lengths: list[float],   # Instructions (MI) per task
+        vm_mips: list[float],         # Processing speed (MIPS) per VM
+        vm_cost_per_sec: list[float], # Cost per second per VM
+        num_nests: int = 25,
+        pa: float = 0.25,             # Discovery / abandonment probability
+        alpha: float = 0.01,          # Step scale factor
+        nag_lr: float = 0.15,         # Nesterov learning rate
+        momentum: float = 0.8,        # Nesterov momentum coefficient
+        w_makespan: float = 0.5,
+        w_cost: float = 0.5,
+    ):
+        self.tasks = np.array(task_lengths, dtype=float)
+        self.vm_mips = np.array(vm_mips, dtype=float)
+        self.vm_cost = np.array(vm_cost_per_sec, dtype=float)
+        self.num_tasks = len(self.tasks)
+        self.num_vms = len(self.vm_mips)
+
+        self.num_nests = num_nests
+        self.pa = pa
+        self.alpha = alpha
+        self.nag_lr = nag_lr
+        self.momentum = momentum
+        self.w_makespan = w_makespan
+        self.w_cost = w_cost
+
+    def _decode(self, continuous_vec: np.ndarray) -> np.ndarray:
+        """Map continuous nest values into valid VM indices [0, num_vms - 1]."""
+        clipped = np.clip(continuous_vec, 0.0, self.num_vms - 1e-6)
+        return np.floor(clipped).astype(int)
+
+    def evaluate(self, continuous_vec: np.ndarray) -> tuple[float, float, float]:
+        """Return (fitness, makespan, total_cost) for a candidate schedule."""
+        mapping = self._decode(continuous_vec)
+        vm_times = np.zeros(self.num_vms, dtype=float)
+        total_cost = 0.0
+
+        for task_idx, vm_idx in enumerate(mapping):
+            exec_time = self.tasks[task_idx] / self.vm_mips[vm_idx]
+            vm_times[vm_idx] += exec_time
+            total_cost += exec_time * self.vm_cost[vm_idx]
+
+        makespan = float(np.max(vm_times))
+        # Normalize roughly using sequential/average baselines for balanced weighting
+        avg_mips = max(float(np.mean(self.vm_mips)), 1e-6)
+        avg_cost = max(float(np.mean(self.vm_cost)), 1e-6)
+        norm_makespan = makespan / (np.sum(self.tasks) / avg_mips + 1e-6)
+        norm_cost = total_cost / (np.sum(self.tasks) / avg_mips * avg_cost + 1e-6)
+
+        fitness = self.w_makespan * norm_makespan + self.w_cost * norm_cost
+        return fitness, makespan, total_cost
+
+    def _numerical_gradient(self, vec: np.ndarray, eps: float = 1e-2) -> np.ndarray:
+        """Finite-difference gradient approximation for discrete/stepped fitness."""
+        grad = np.zeros_like(vec)
+        base_fit, _, _ = self.evaluate(vec)
+        for d in range(len(vec)):
+            perturbed = vec.copy()
+            perturbed[d] = np.clip(perturbed[d] + eps, 0.0, self.num_vms - 1e-6)
+            perturbed_fit, _, _ = self.evaluate(perturbed)
+            grad[d] = (perturbed_fit - base_fit) / eps
+        return grad
+
+    def optimize(self, iterations: int = 100) -> dict:
+        nests = np.random.uniform(0.0, self.num_vms - 1e-6, size=(self.num_nests, self.num_tasks))
+        velocities = np.zeros_like(nests)
+        fitness = np.zeros(self.num_nests)
+
+        for i in range(self.num_nests):
+            fitness[i], _, _ = self.evaluate(nests[i])
+
+        best_idx = int(np.argmin(fitness))
+        best_nest = nests[best_idx].copy()
+        best_fit, best_makespan, best_cost = self.evaluate(best_nest)
+
+        for _ in range(iterations):
+            # 1. Global search via Lévy flights
+            for i in range(self.num_nests):
+                step = levy_flight(self.num_tasks)
+                candidate = nests[i] + self.alpha * step * (nests[i] - best_nest)
+                cand_fit, _, _ = self.evaluate(candidate)
+                j = random.randrange(self.num_nests)
+                if cand_fit < fitness[j]:
+                    nests[j] = candidate
+                    fitness[j] = cand_fit
+
+            # 2. Local search via Nesterov Accelerated Gradient (NAG) on top solutions
+            top_indices = np.argsort(fitness)[: max(1, self.num_nests // 3)]
+            for idx in top_indices:
+                # Look-ahead position
+                lookahead = nests[idx] + self.momentum * velocities[idx]
+                grad = self._numerical_gradient(lookahead)
+                velocities[idx] = self.momentum * velocities[idx] - self.nag_lr * grad
+                nag_candidate = np.clip(
+                    nests[idx] + velocities[idx], 0.0, self.num_vms - 1e-6
+                )
+                nag_fit, _, _ = self.evaluate(nag_candidate)
+                if nag_fit < fitness[idx]:
+                    nests[idx] = nag_candidate
+                    fitness[idx] = nag_fit
+
+            # 3. Abandon worst nests with probability pa and generate new ones
+            worst_count = int(self.pa * self.num_nests)
+            if worst_count > 0:
+                worst_indices = np.argsort(fitness)[-worst_count:]
+                for idx in worst_indices:
+                    nests[idx] = np.random.uniform(
+                        0.0, self.num_vms - 1e-6, size=self.num_tasks
+                    )
+                    fitness[idx], _, _ = self.evaluate(nests[idx])
+
+            # Update global best
+            curr_best_idx = int(np.argmin(fitness))
+            if fitness[curr_best_idx] < best_fit:
+                best_fit, best_makespan, best_cost = self.evaluate(nests[curr_best_idx])
+                best_nest = nests[curr_best_idx].copy()
+
+        return {
+            "vm_assignment": self._decode(best_nest).tolist(),
+            "fitness": best_fit,
+            "makespan_sec": best_makespan,
+            "total_cost": best_cost,
+        }
+
+
+if __name__ == "__main__":
+    np.random.seed(42)
+    random.seed(42)
+
+    tasks = np.random.uniform(1000, 10000, size=30).tolist()
+    vm_mips = [500, 1000, 1500, 2000]
+    vm_cost = [0.02, 0.05, 0.08, 0.12]
+
+    scheduler = CloudSchedulerNAGCSA(tasks, vm_mips, vm_cost)
+    result = scheduler.optimize(iterations=80)
+    print("Best VM Assignment:", result["vm_assignment"])
+    print(f"Makespan: {result['makespan_sec']:.2f}s | Cost: {result['total_cost']:.2f}")
+
