@@ -1,0 +1,138 @@
+import numpy as np
+import random
+
+class WaterNetworkACO:
+    def __init__(self, node_coords, source_idx, n_ants=10, epochs=50, alpha=1.0, beta=2.0, evaporation=0.1, Q=100.0):
+        """
+        Ant Colony Optimization for Water Distribution Network Layout
+        :param node_coords: List of tuples (x, y) representing nodes
+        :param source_idx: Index of the primary water source/reservoir node
+        """
+        self.coords = np.array(node_coords)
+        self.num_nodes = len(node_coords)
+        self.source_idx = source_idx
+        self.n_ants = n_ants
+        self.epochs = epochs
+        self.alpha = alpha          # Pheromone importance
+        self.beta = beta            # Distance heuristic importance
+        self.evaporation = evaporation
+        self.Q = Q                  # Pheromone reward factor
+        
+        # Calculate distance matrix
+        self.dist_matrix = np.linalg.norm(self.coords[:, np.newaxis] - self.coords[np.newaxis, :], axis=2)
+        
+        # Initialize visibility heuristic (inverse of distance to prioritize nearby paths)
+        # Avoid division by zero on self-loops
+        with np.errstate(divide='ignore'):
+            self.visibility = 1.0 / self.dist_matrix
+        self.visibility[np.isinf(self.visibility)] = 0
+        
+        # Initialize pheromone levels matrix uniformly
+        self.pheromones = np.ones((self.num_nodes, self.num_nodes)) * 1.0
+
+    def solve(self):
+        best_layout = None
+        best_cost = float('inf')
+        
+        for epoch in range(self.epochs):
+            all_layouts = []
+            all_costs = []
+            
+            for ant in range(self.n_ants):
+                # Construct a tree layout connecting all nodes to the water source
+                layout_edges, cost = self._construct_solution()
+                all_layouts.append(layout_edges)
+                all_costs.append(cost)
+                
+                # Keep track of the globally optimal distribution system layout
+                if cost < best_cost:
+                    best_cost = cost
+                    best_layout = layout_edges
+            
+            # Update pheromones based on the performance of all ants
+            self._update_pheromones(all_layouts, all_costs)
+            
+            if (epoch + 1) % 10 == 0 or epoch == 0:
+                print(f"Epoch {epoch+1}/{self.epochs} - Lowest Distribution Network Cost: {best_cost:.2f} meters")
+                
+        return best_layout, best_cost
+
+    def _construct_solution(self):
+        visited = {self.source_idx}
+        unvisited = set(range(self.num_nodes)) - visited
+        layout_edges = []
+        total_length = 0.0
+        
+        # Grow the distribution network until all demand nodes are connected
+        while unvisited:
+            candidates = []
+            probabilities = []
+            
+            # Evaluate all possible valid connections from the current network to unvisited nodes
+            for u in visited:
+                for v in unvisited:
+                    # Calculate probability based on edge pheromone and spatial proximity
+                    tau = self.pheromones[u][v] ** self.alpha
+                    eta = self.visibility[u][v] ** self.beta
+                    
+                    candidates.append((u, v))
+                    probabilities.append(tau * eta)
+                    
+            prob_sum = sum(probabilities)
+            probabilities = [p / prob_sum for p in probabilities]
+            
+            # Select the next pipeline path probabilistically
+            chosen_edge = candidates[np.random.choice(len(candidates), p=probabilities)]
+            u_node, v_node = chosen_edge
+            
+            layout_edges.append(chosen_edge)
+            total_length += self.dist_matrix[u_node][v_node]
+            
+            visited.add(v_node)
+            unvisited.remove(v_node)
+            
+        return layout_edges, total_length
+
+    def _update_pheromones(self, layouts, costs):
+        # 1. Evaporate pheromones across all prospective paths
+        self.pheromones *= (1.0 - self.evaporation)
+        
+        # 2. Deposit new pheromones based on layout efficiency
+        for edges, cost in zip(layouts, costs):
+            # Better (shorter) networks receive higher reinforcements
+            pheromone_deposit = self.Q / cost
+            for u, v in edges:
+                self.pheromones[u][v] += pheromone_deposit
+                self.pheromones[v][u] += pheromone_deposit # Bi-directional network routing
+
+
+# --- Simulation Runner ---
+if __name__ == "__main__":
+    # Define coordinate positions of 1 Reservoir (Node 0) and 5 Demand Points (Nodes 1-5)
+    # Units are mock coordinates mapped to meters
+    distribution_nodes = [
+        (10, 50),  # Reservoir (Source)
+        (25, 80),  # Demand Point 1
+        (40, 20),  # Demand Point 2
+        (70, 90),  # Demand Point 3
+        (85, 45),  # Demand Point 4
+        (50, 60)   # Demand Point 5
+    ]
+    reservoir_index = 0
+    
+    # Initialize and execute the optimizer
+    aco_solver = WaterNetworkACO(
+        node_coords=distribution_nodes, 
+        source_idx=reservoir_index, 
+        n_ants=15, 
+        epochs=50, 
+        evaporation=0.1
+    )
+    
+    optimal_pipes, total_pipeline_cost = aco_solver.solve()
+    
+    print("\n=== Optimization Output ===")
+    print(f"Total Optimized Infrastructure Length: {total_pipeline_cost:.2f} meters")
+    print("Constructed Pipe Connections Layout:")
+    for source_node, target_node in optimal_pipes:
+        print(f" -> Node {source_node} connected to Node {target_node}")
